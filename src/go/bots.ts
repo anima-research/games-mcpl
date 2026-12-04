@@ -48,6 +48,7 @@ export class BotPool {
       const p: Pending = { job, resolve, reject, tries: 0 };
       // A worker that cannot run at all: search here, small, rather than leave the game stuck.
       p.reject = (e) => {
+        if (this.closed) { reject(e); return; }
         this.log(`go bot worker failed (${e.message}); searching on the main thread at the easy budget`);
         try { resolve(fallback()); } catch (err) { reject(err as Error); }
       };

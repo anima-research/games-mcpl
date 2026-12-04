@@ -73,7 +73,11 @@ class FastBoard {
       if (this.b[q] === opp && this.liberties(q, 1) === 0) { const k = this.remove(q); captured += k; if (k === 1) capturedAt = q; }
     }
     if (captured === 0 && this.liberties(p, 1) === 0) { this.b[p] = EMPTY; return false; }
-    this.ko = captured === 1 && this.liberties(p, 2) === 1 ? capturedAt : -1;
+    // Simple ko only occurs when a single isolated stone captures a single stone and is left in atari;
+    // if `p` connects to any friendly stone, recapturing takes >= 2 stones (snapback, not ko).
+    let ownNeighbor = false;
+    for (const q of this.nb[p]!) if (this.b[q] === c) { ownNeighbor = true; break; }
+    this.ko = captured === 1 && !ownNeighbor && this.liberties(p, 2) === 1 ? capturedAt : -1;
     return true;
   }
 

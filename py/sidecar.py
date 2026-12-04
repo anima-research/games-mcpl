@@ -190,7 +190,14 @@ class Doom:
             g.set_automap_render_textures(False)
             g.set_notifications_buffer_enabled(True)
             g.set_notifications_buffer_size(16)
-            g.init()
+            try:
+                g.init()
+            except Exception:
+                try:
+                    g.close()
+                except Exception:
+                    pass
+                raise
             self.g, self.game, self.skill, self.res = g, game, skill, res
         else:
             if self.paused:
@@ -274,12 +281,12 @@ class Doom:
 
     def close(self):
         self.paused = False
-        if self.g is not None:
+        g, self.g = self.g, None
+        if g is not None:
             try:
-                self.g.close()
+                g.close()
             except Exception:
                 pass
-        self.g = None
 
     def require(self):
         if self.g is None:
@@ -1061,53 +1068,63 @@ def main():
     out = sys.stdout
     import signal
     def bye(*_):
-        doom.close()
-        sys.exit(0)
+        raise SystemExit(0)
     signal.signal(signal.SIGTERM, bye)
     signal.signal(signal.SIGINT, bye)
     sys.stdout = sys.stderr  # anything the engine prints must not corrupt the protocol stream
     def reply(obj):
         out.write(json.dumps(obj) + "\n")
         out.flush()
-    reply({"id": None, "ok": True, "result": {"hello": "doom-sidecar", "vizdoom": vzd.__version__, "games": list(GAMES)}})
-    for line in sys.stdin:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            req = json.loads(line)
-        except Exception as e:
-            reply({"id": None, "ok": False, "error": f"bad json: {e}"})
-            continue
-        rid, op, args = req.get("id"), req.get("op"), req.get("args") or {}
-        try:
-            t0 = time.time()
-            if op == "games":
-                res = {"games": {k: {"title": v["title"], "maps": v["maps"]} for k, v in GAMES.items()}, "skills": SKILLS}
-            elif op == "start":
-                res = doom.start(**args)
-            elif op == "act":
-                res = doom.act(args.get("actions") or [], args.get("stop_on"), args.get("image", "frame"), float(args.get("image_scale", 1.0)))
-            elif op == "look":
-                res = doom.observe(image=args.get("image", "frame"), image_scale=float(args.get("image_scale", 1.0)))
-            elif op == "state":
-                res = doom.observe(image="none")
-            elif op == "save":
-                res = doom.save(args.get("name", "autosave"))
-            elif op == "stop":
-                doom.close()
-                res = {"stopped": True}
-            elif op == "ping":
-                res = {"pong": True, "running": doom.g is not None}
-            else:
-                raise ValueError(f"unknown op {op!r}")
-            if isinstance(res, dict):
-                res["took_ms"] = int((time.time() - t0) * 1000)
-            reply({"id": rid, "ok": True, "result": res})
-        except Exception as e:
-            log("error:", repr(e))
-            reply({"id": rid, "ok": False, "error": f"{type(e).__name__}: {e}"})
-    doom.close()  # stdin closed: the server is gone, take the engine with us
+    try:
+        reply({"id": None, "ok": True, "result": {"hello": "doom-sidecar", "vizdoom": vzd.__version__, "games": list(GAMES)}})
+        for line in sys.stdin:
+            line = line.strip()
+            if not line:
+                continue
+            try:
+                req = json.loads(line)
+            except Exception as e:
+                reply({"id": None, "ok": False, "error": f"bad json: {e}"})
+                continue
+            if not isinstance(req, dict):
+                reply({"id": None, "ok": False, "error": "request must be a JSON object"})
+                continue
+            rid, op = req.get("id"), req.get("op")
+            raw_args = req.get("args")
+            args = {} if raw_args is None else raw_args
+            try:
+                if not isinstance(args, dict):
+                    raise ValueError("args must be a JSON object")
+                t0 = time.time()
+                if op == "games":
+                    res = {"games": {k: {"title": v["title"], "maps": v["maps"]} for k, v in GAMES.items()}, "skills": SKILLS}
+                elif op == "start":
+                    res = doom.start(**args)
+                elif op == "act":
+                    res = doom.act(args.get("actions") or [], args.get("stop_on"), args.get("image", "frame"), float(args.get("image_scale", 1.0)))
+                elif op == "look":
+                    res = doom.observe(image=args.get("image", "frame"), image_scale=float(args.get("image_scale", 1.0)))
+                elif op == "state":
+                    res = doom.observe(image="none")
+                elif op == "save":
+                    res = doom.save(args.get("name", "autosave"))
+                elif op == "stop":
+                    doom.close()
+                    res = {"stopped": True}
+                elif op == "ping":
+                    res = {"pong": True, "running": doom.g is not None}
+                else:
+                    raise ValueError(f"unknown op {op!r}")
+                if isinstance(res, dict):
+                    res["took_ms"] = int((time.time() - t0) * 1000)
+                reply({"id": rid, "ok": True, "result": res})
+            except Exception as e:
+                log("error:", repr(e))
+                reply({"id": rid, "ok": False, "error": f"{type(e).__name__}: {e}"})
+    except (BrokenPipeError, KeyboardInterrupt):
+        pass
+    finally:
+        doom.close()  # stdin closed, broken pipe, or signal: take the engine with us
 
 
 if __name__ == "__main__":
