@@ -90,11 +90,17 @@ export class GoMatch {
   rematch?: string;
   createdAt = Date.now();
   updatedAt = Date.now();
+  /** Move count at the last go_resume, so re-entering scoring requires two fresh consecutive passes. */
+  resumedAtMove = 0;
   /** The bot is searching its reply (not persisted: a search does not survive a restart). */
   thinking = false;
   private tail: Promise<unknown> = Promise.resolve();
 
   constructor(readonly code: string, readonly settings: GoSettings) { this.game = new GoGame(settings.size, settings.komi); }
+
+  passesSinceResume(): number {
+    return Math.min(this.game.passes, Math.max(0, this.game.moves.length - this.resumedAtMove));
+  }
 
   /** Calls on one match run one at a time (two players, a bot reply in between). */
   lock<T>(fn: () => Promise<T>): Promise<T> {
@@ -488,7 +494,7 @@ export class GoTables extends EventEmitter {
       }
       case 'go_pass': {
         g.pass(); this.save(m);
-        if (g.passes >= 2) return this.scoring(r, change, 'You passed; that is two passes.');
+        if (m.passesSinceResume() >= 2) return this.scoring(r, change, 'You passed; that is two passes.');
         return this.after(r, change, 'You passed.', `${colorName(me)} passed — pass too to end play.`);
       }
       case 'go_resign': {
@@ -500,6 +506,7 @@ export class GoTables extends EventEmitter {
         const back = [...g.moves].reverse().findIndex((mv) => mv.color === me);
         if (back < 0) return fail('Nothing of yours to undo.');
         for (let i = 0; i <= back; i++) g.undo();
+        m.resumedAtMove = Math.min(m.resumedAtMove, g.moves.length);
         this.save(m);
         return ok(`Took back ${back + 1} move${back ? 's' : ''}.`, this.view(r));
       }
@@ -516,9 +523,14 @@ export class GoTables extends EventEmitter {
         if (!pts.length) return fail('points: give at least one point, e.g. ["C3"].');
         const bad = pts.filter((x) => x.p === null || g.board[x.p] === 0).map((x) => x.s);
         if (bad.length) return fail(`No stones at ${bad.join(', ')}.`);
+        const toggled = new Set<number>();
         for (const { p } of pts) {
+          if (toggled.has(p!)) continue;
           const was = m.dead.has(p!);
-          for (const s of groupAt(g.board, g.n, p!).stones) { if (was) m.dead.delete(s); else m.dead.add(s); }
+          for (const s of groupAt(g.board, g.n, p!).stones) {
+            toggled.add(s);
+            if (was) m.dead.delete(s); else m.dead.add(s);
+          }
         }
         m.accepted.clear();
         if (m.isBot(opp)) m.accepted.add(opp);
@@ -534,7 +546,7 @@ export class GoTables extends EventEmitter {
         return ok('Accepted. Waiting for your opponent.');
       }
       case 'go_resume': {
-        m.phase = 'playing'; m.dead.clear(); m.accepted.clear(); this.save(m);
+        m.phase = 'playing'; m.dead.clear(); m.accepted.clear(); m.resumedAtMove = g.moves.length; this.save(m);
         const next = g.toMove;
         this.tell(change, m, opp, `${colorName(me)} resumed play. ${colorName(next)} to move.`, next === opp ? ['surface:turn', 'go:scoring'] : ['go:scoring'], true);
         if (next !== me && m.isBot(next)) return this.after(r, change, 'Play resumed.', '');
@@ -566,11 +578,15 @@ export class GoTables extends EventEmitter {
     if (mv.resign) { m.phase = 'over'; m.result = `${c === BLACK ? 'W' : 'B'}+R`; this.save(m); return `${colorName(c)} (bot) resigns — you win (${m.result}).`; }
     if (mv.point === null) {
       g.pass(); this.save(m);
-      if (g.passes >= 2) { await this.enterScoring(m); return `${colorName(c)} (bot) passes too.`; }
+      if (m.passesSinceResume() >= 2) { await this.enterScoring(m); return `${colorName(c)} (bot) passes too.`; }
       return `${colorName(c)} (bot) passes.`;
     }
     const res = g.play(mv.point);
-    if (!res.ok) { g.pass(); this.save(m); return `${colorName(c)} (bot) passes.`; }
+    if (!res.ok) {
+      g.pass(); this.save(m);
+      if (m.passesSinceResume() >= 2) { await this.enterScoring(m); return `${colorName(c)} (bot) passes too.`; }
+      return `${colorName(c)} (bot) passes.`;
+    }
     this.save(m);
     return `${colorName(c)} (bot) plays ${pointName(mv.point, g.n)}${res.captured.length ? `, capturing ${res.captured.length}` : ''}.`;
   }
@@ -593,7 +609,7 @@ export class GoTables extends EventEmitter {
 
   private finish(r: GoRef, change: GoChange, lead: string): Out {
     const m = r.match; const sc = m.score();
-    m.phase = 'over'; m.result = `${sc.winner === BLACK ? 'B' : 'W'}+${Math.abs(sc.margin)}`; this.save(m);
+    m.phase = 'over'; m.result = sc.winner === null ? '0' : `${sc.winner === BLACK ? 'B' : 'W'}+${Math.abs(sc.margin)}`; this.save(m);
     this.tell(change, m, other(r.color), `${lead} ${sc.text} (${m.result})`, ['surface:done', 'go:over']);
     return ok(`${lead} ${sc.text}`, `Result: ${m.result}.`);
   }
@@ -701,6 +717,7 @@ export class GoTables extends EventEmitter {
       writeFileSync(this.file(m.code), JSON.stringify({
         code: m.code, settings: m.settings, phase: m.phase, result: m.result ?? null, rematch: m.rematch ?? null,
         seats: { black: seat(BLACK), white: seat(WHITE) }, game: m.game.toJSON(), dead: [...m.dead], accepted: [...m.accepted],
+        resumedAtMove: m.resumedAtMove,
         createdAt: m.createdAt, updatedAt: m.updatedAt, ...(retired ? { retired: true } : {}),
       }));
     } catch (e) { this.log(`go: could not save ${m.code}: ${(e as Error).message}`); }
@@ -715,6 +732,7 @@ export class GoTables extends EventEmitter {
     m.seats = { [BLACK]: j.seats.black ?? null, [WHITE]: j.seats.white ?? null } as Record<Color, Seat | null>;
     m.phase = j.phase; m.result = j.result ?? undefined; m.rematch = j.rematch ?? undefined;
     m.dead = new Set(j.dead ?? []); m.accepted = new Set(j.accepted ?? []);
+    m.resumedAtMove = typeof j.resumedAtMove === 'number' ? j.resumedAtMove : 0;
     m.createdAt = j.createdAt ?? Date.now(); m.updatedAt = j.updatedAt ?? m.createdAt;
     return m;
   }

@@ -165,6 +165,7 @@ export class Games extends EventEmitter {
   readonly catalogue: Catalogue;
   readonly recordings: Recordings;
   private sweeper: NodeJS.Timeout;
+  private shuttingDown = false;
 
   constructor(private config: Config, private log: (m: string) => void) {
     super();
@@ -209,16 +210,25 @@ export class Games extends EventEmitter {
         this.emit('state', owner.sub, { cause, started: existing } satisfies StateChange);
         await this.autosave(existing);
         return { session: existing, obs };
-      });
+      }, cause);
     }
     if (existing) await this.end(existing, 'stopped', 'replaced by a new game', cause, false);
     if (this.sessions.size >= this.config.maxGames) throw new Fault(503, `All ${this.config.maxGames} game slots are busy right now; try again in a little while.`);
 
     const id = `g${randomBytes(4).toString('hex')}`;
     const cwd = this.recordings.prepare(id);
-    const engine = new Engine(this.config.python, this.config.sidecar, { ...(this.config.wadDir ? { DOOM_WAD_DIR: this.config.wadDir } : {}) }, (m) => this.log(`[${owner.name}] ${m}`), cwd);
-    const session = new GameSession(owner, game, map, skill, engine, id);
+    let session!: GameSession;
+    const engine = new Engine(
+      this.config.python,
+      this.config.sidecar,
+      { ...(this.config.wadDir ? { DOOM_WAD_DIR: this.config.wadDir } : {}) },
+      (m) => this.log(`[${owner.name}] ${m}`),
+      cwd,
+      { onExit: (reason) => { if (!this.shuttingDown && session && !session.busy && this.sessions.has(session.id)) void this.end(session, 'stopped', reason); } },
+    );
+    session = new GameSession(owner, game, map, skill, engine, id);
     session.keep = existing?.keep ?? false;
+    session.busy = true;
     this.sessions.set(session.id, session);
     this.byOwner.set(owner.sub, session);
     this.emit('list');
@@ -234,6 +244,8 @@ export class Games extends EventEmitter {
     } catch (e) {
       await this.end(session, 'stopped', `engine failed: ${(e as Error).message}`, cause);
       throw e instanceof Fault ? e : new Fault(500, `The game engine could not start: ${(e as Error).message}`);
+    } finally {
+      session.busy = false;
     }
   }
 
@@ -248,7 +260,7 @@ export class Games extends EventEmitter {
       if (session.status !== before) this.emit('state', owner.sub, { cause } satisfies StateChange);
       await this.autosave(session);
       return { session, obs };
-    });
+    }, cause);
   }
 
   async look(owner: Principal, image = 'frame', image_scale = 1, cause?: unknown): Promise<{ session: GameSession; obs: Observation }> {
@@ -260,7 +272,7 @@ export class Games extends EventEmitter {
       const { frame_jpeg: _f, automap_jpeg: _a, ...rest } = obs;
       session.last = rest;
       return { session, obs };
-    });
+    }, cause);
   }
 
   say(owner: Principal, text: string, cause?: unknown): GameSession {
@@ -318,12 +330,21 @@ export class Games extends EventEmitter {
       const st = this.recordings.readState(id);
       if (!st || !st.owner || this.sessions.size >= this.config.maxGames) continue;
       const owner: Principal = st.owner;
-      const engine = new Engine(this.config.python, this.config.sidecar, { ...(this.config.wadDir ? { DOOM_WAD_DIR: this.config.wadDir } : {}) }, (m) => this.log(`[${owner.name}] ${m}`), this.recordings.path(id));
-      const session = new GameSession(owner, st.game, st.map, st.skill, engine, id, st.createdAt);
+      let session!: GameSession;
+      const engine = new Engine(
+        this.config.python,
+        this.config.sidecar,
+        { ...(this.config.wadDir ? { DOOM_WAD_DIR: this.config.wadDir } : {}) },
+        (m) => this.log(`[${owner.name}] ${m}`),
+        this.recordings.path(id),
+        { onExit: (reason) => { if (!this.shuttingDown && session && !session.busy && this.sessions.has(session.id)) void this.end(session, 'stopped', reason); } },
+      );
+      session = new GameSession(owner, st.game, st.map, st.skill, engine, id, st.createdAt);
       session.turn = st.turn ?? 0;
       session.lastSay = st.lastSay ?? undefined;
       session.keep = st.keep === true;
       session.parked = st.parked === true;
+      session.busy = true;
       // replay the recorded log and chat so watchers and the player see history
       for (const e of this.recordings.events(id) as any[]) {
         if (e?.type === 'turn' && e.record) session.log.push(e.record);
@@ -343,6 +364,8 @@ export class Games extends EventEmitter {
       } catch (e) {
         this.log(`could not resume ${id}: ${(e as Error).message}`);
         await this.end(session, 'stopped', `could not resume after restart: ${(e as Error).message}`);
+      } finally {
+        session.busy = false;
       }
     }
     this.emit('list');
@@ -385,11 +408,21 @@ export class Games extends EventEmitter {
 
   /** Stop without ending: every running game stays resumable (autosaved after its last turn). */
   async shutdown() {
+    this.shuttingDown = true;
     clearInterval(this.sweeper);
+    const closing: Promise<void>[] = [];
     for (const s of [...this.sessions.values()]) {
-      if (s.status === 'running') { this.recordings.writeState(s.id, { ...(this.recordings.readState(s.id) ?? {}), ...this.stateOf(s), resumable: this.recordings.hasSave(s.id) }); s.engine.kill(); }
-      else await this.end(s, s.status, 'server shutting down');
+      if (s.status === 'running') {
+        this.sessions.delete(s.id);
+        if (this.byOwner.get(s.owner.sub) === s) this.byOwner.delete(s.owner.sub);
+        this.recordings.writeState(s.id, { ...(this.recordings.readState(s.id) ?? {}), ...this.stateOf(s), resumable: this.recordings.hasSave(s.id) });
+        closing.push(s.engine.close());
+      } else {
+        await this.end(s, s.status, 'server shutting down');
+        closing.push(s.engine.close());
+      }
     }
+    await Promise.all(closing);
   }
 
   private loadRecent() {
@@ -408,12 +441,15 @@ export class Games extends EventEmitter {
     return s;
   }
 
-  private async withLock<T>(session: GameSession, fn: () => Promise<T>): Promise<T> {
+  private async withLock<T>(session: GameSession, fn: () => Promise<T>, cause?: unknown): Promise<T> {
     if (session.busy) throw new Fault(409, 'Your previous game call is still running; wait for it to return.');
     session.busy = true;
     try { return await fn(); }
     catch (e) {
-      if (e instanceof EngineError) throw new Fault(500, `Game engine error: ${e.message}`);
+      if (e instanceof EngineError) {
+        if (session.engine.closed) await this.end(session, 'stopped', `engine failed: ${e.message}`, cause);
+        throw new Fault(500, `Game engine error: ${e.message}`);
+      }
       throw e;
     } finally { session.busy = false; }
   }

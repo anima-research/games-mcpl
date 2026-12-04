@@ -13,7 +13,8 @@ export const colorName = (c: Color): string => (c === BLACK ? 'Black' : 'White')
 const LETTERS = 'ABCDEFGHJKLMNOPQRST';
 
 export function parsePoint(s: string, n: number): number | null {
-  const m = s.trim().toUpperCase().match(/^([A-HJ-T])(\d{1,2})$/);
+  if (typeof s !== 'string') return null;
+  const m = s.trim().toUpperCase().match(/^([A-HJ-T])([1-9]\d?)$/);
   if (!m) return null;
   const x = LETTERS.indexOf(m[1]!);
   const row = Number(m[2]);
@@ -75,6 +76,7 @@ export type MoveResult = { ok: true; captured: number[] } | { ok: false; reason:
  * unchanged). Superko is the caller's job (it needs history); see Game.play.
  */
 export function placeStone(b: Int8Array, n: number, p: number, c: Color): MoveResult {
+  if (!Number.isInteger(p) || p < 0 || p >= n * n) return { ok: false, reason: 'out of bounds' };
   if (b[p] !== EMPTY) return { ok: false, reason: 'occupied' };
   const nb = neighbors(n);
   b[p] = c;
@@ -93,7 +95,7 @@ export function placeStone(b: Int8Array, n: number, p: number, c: Color): MoveRe
   return { ok: true, captured };
 }
 
-export interface Score { black: number; white: number; komi: number; margin: number; winner: Color; text: string }
+export interface Score { black: number; white: number; komi: number; margin: number; winner: Color | null; text: string }
 
 /**
  * Area score: stones on the board plus empty regions bordered by one color only. `dead` stones
@@ -101,7 +103,7 @@ export interface Score { black: number; white: number; komi: number; margin: num
  */
 export function areaScore(board: Int8Array, n: number, komi: number, dead: Set<number> = new Set()): Score & { owner: Int8Array } {
   const b = Int8Array.from(board);
-  for (const p of dead) b[p] = EMPTY;
+  for (const p of dead) if (p >= 0 && p < n * n) b[p] = EMPTY;
   const nb = neighbors(n);
   const owner = new Int8Array(n * n);
   const seen = new Uint8Array(n * n);
@@ -124,9 +126,13 @@ export function areaScore(board: Int8Array, n: number, komi: number, dead: Set<n
     if (borders === BLACK) { black += region.length; for (const q of region) owner[q] = BLACK; }
     else if (borders === WHITE) { white += region.length; for (const q of region) owner[q] = WHITE; }
   }
-  const margin = black - (white + komi);
-  const winner: Color = margin > 0 ? BLACK : WHITE;
-  const text = `Black ${black}, White ${white} + ${komi} komi = ${white + komi}. ${colorName(winner)} wins by ${Math.abs(margin)}.`;
+  const rawMargin = black - (white + komi);
+  const margin = Math.abs(rawMargin) < 1e-9 ? 0 : Math.round(rawMargin * 1000) / 1000;
+  const winner: Color | null = margin > 0 ? BLACK : margin < 0 ? WHITE : null;
+  const whiteTotal = Math.round((white + komi) * 1000) / 1000;
+  const text = winner === null
+    ? `Black ${black}, White ${white} + ${komi} komi = ${whiteTotal}. Draw (jigo).`
+    : `Black ${black}, White ${white} + ${komi} komi = ${whiteTotal}. ${colorName(winner)} wins by ${Math.abs(margin)}.`;
   return { black, white, komi, margin, winner, text, owner };
 }
 
@@ -232,9 +238,9 @@ export class GoGame {
   undo(): boolean {
     const snap = this.snapshots.pop();
     if (!snap) return false;
-    this.history.delete(this.key());
+    const undone = this.moves.pop();
+    if (undone && undone.point !== null) this.history.delete(this.key());
     this.board = snap.board; this.toMove = snap.toMove; this.captures = snap.captures;
-    this.moves.pop();
     return true;
   }
 
